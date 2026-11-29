@@ -410,6 +410,7 @@ def test_foundry_agent_uses_explicit_messages_and_validates_json_output() -> Non
         def upstream(request: Request) -> Response:
             body = loads(request.content)
             assert request.url.path == "/api/projects/store/openai/v1/responses"
+            assert not request.url.query
             assert body["agent_reference"] == {"type": "agent_reference", "name": "ba", "version": "1"}
             assert "text" not in body
             developer, user = body["input"]
