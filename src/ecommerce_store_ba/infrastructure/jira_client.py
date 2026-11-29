@@ -8,6 +8,7 @@ from ecommerce_store_ba.application.run_errors import JiraRejectedError, JiraUna
 from ecommerce_store_ba.application.run_models import JiraContext, JiraReference, Run
 
 type Node = dict[str, JsonValue]
+type References = dict[str, tuple[int, str, str | None]]
 
 
 class _IssueKey(BaseModel):
@@ -59,7 +60,7 @@ class JiraClient:
                     "issuetype": {"id": self._issue_type_id},
                     "summary": run.draft.process.title[:255],
                     "labels": [_marker(run)],
-                    "description": _doc([_panel(run)]),
+                    "description": _doc([_process_block(run)]),
                 }
             },
         )
@@ -84,14 +85,14 @@ class JiraClient:
         original = description.get("content")
         if description.get("type") != "doc" or description.get("version") != 1 or not isinstance(original, list):
             raise JiraUnavailableError
-        panel = _panel(run)
-        managed = [block for block in original if _matches_panel(block, marker_block)]
-        if managed != [panel]:
-            content = [block for block in original if not _matches_panel(block, marker_block)]
+        process = _process_block(run)
+        managed = [block for block in original if _matches_process_block(block, marker_block)]
+        if managed != [process]:
+            content = [block for block in original if not _matches_process_block(block, marker_block)]
             await self._request(
                 "PUT",
                 f"issue/{issue.key}",
-                json={"fields": {"description": {**description, "content": [*content, panel]}}},
+                json={"fields": {"description": {**description, "content": [*content, process]}}},
             )
         return self._reference(issue.key)
 
@@ -138,66 +139,113 @@ def _doc(blocks: list[Node]) -> Node:
     return {"type": "doc", "version": 1, "content": cast(list[JsonValue], blocks)}
 
 
-def _paragraph(value: str, url: str | None = None) -> Node:
+def _text(value: str, url: str | None = None) -> Node:
     text: Node = {"type": "text", "text": value}
     if url is not None and url.startswith("https://"):
         text["marks"] = [{"type": "link", "attrs": {"href": url}}]
-    return {"type": "paragraph", "content": [text]}
+    return text
 
 
-def _matches_panel(node: JsonValue, marker: Node) -> bool:
-    if not isinstance(node, dict) or node.get("type") != "panel":
+def _paragraph(value: str | None = None, url: str | None = None, *, citations: list[Node] | None = None) -> Node:
+    content: list[JsonValue] = [_text(value, url)] if value is not None else []
+    if citations:
+        if content:
+            content.append(_text(" "))
+        content.extend(citations)
+    return {"type": "paragraph", "content": content}
+
+
+def _heading(value: str) -> Node:
+    return {"type": "heading", "attrs": {"level": 3}, "content": [_text(value)]}
+
+
+def _citations(source_ids: list[str], references: References) -> list[Node]:
+    content: list[Node] = []
+    for source_id in dict.fromkeys(source_ids):
+        number, _, url = references[source_id]
+        if content:
+            content.append(_text(" "))
+        content.append(_text(f"[{number}]", url))
+    return content
+
+
+def _table_row(cells: list[Node], *, header: bool = False) -> Node:
+    cell_type = "tableHeader" if header else "tableCell"
+    return {"type": "tableRow", "content": [{"type": cell_type, "content": [cell]} for cell in cells]}
+
+
+def _matches_process_block(node: JsonValue, marker: Node) -> bool:
+    if not isinstance(node, dict) or node.get("type") not in ("panel", "expand"):
         return False
     content = node.get("content")
-    return isinstance(content, list) and bool(content) and content[0] == marker
+    return isinstance(content, list) and bool(content) and content[0 if node["type"] == "panel" else -1] == marker
 
 
-def _panel(run: Run) -> Node:
+def _process_block(run: Run) -> Node:
     assert run.draft is not None and run.figjam_url is not None
     draft = run.draft
     process = draft.process
-    actors = {actor.id: actor.name for actor in process.actors}
-    steps = {step.id: step.label for step in process.steps}
+    sources = [(source.id, source.title, source.url) for source in draft.sources]
+    if issue := draft.jira_context:
+        sources.append((issue.source_id, f"Jira {issue.key} · {issue.summary}", issue.url))
+    references = {source_id: (index, title, url) for index, (source_id, title, url) in enumerate(sources, 1)}
     content: list[Node] = [
-        _paragraph(f"BA process {_marker(run)}"),
-        _paragraph(process.title),
-        _paragraph(f"{run.request.method} {run.request.path} · LiveDocs {draft.snapshot_id} · Draft {draft.checksum}"),
-        _paragraph("Editable process in FigJam", run.figjam_url),
-        _paragraph("Steps"),
+        _heading("Endpoint"),
+        _paragraph(f"{run.request.service.capitalize()} API · {run.request.method} {run.request.path}"),
+        _heading("Flow description"),
     ]
-    content.extend(
-        _paragraph(f"{actors[step.actor_id]} · {step.label} [{', '.join(step.source_ids)}]") for step in process.steps
-    )
-    content.append(_paragraph("Transitions"))
-    for transition in process.transitions:
-        condition = f" if {transition.condition}" if transition.condition else ""
-        content.append(
-            _paragraph(
-                f"{transition.kind.title()} · {steps[transition.from_id]} → {steps[transition.to_id]}"
-                f"{condition} [{', '.join(transition.source_ids)}]"
-            )
+    if process.description is not None:
+        content.extend(
+            _paragraph(item.text, citations=_citations(item.source_ids, references)) for item in process.description
         )
+    else:
+        actors = {actor.id: actor.name for actor in process.actors}
+        content.extend(
+            _paragraph(f"{actors[step.actor_id]} · {step.label}", citations=_citations(step.source_ids, references))
+            for step in process.steps
+        )
+    content.extend(
+        [
+            _heading("Process diagram"),
+            _paragraph("Editable process in FigJam", run.figjam_url),
+        ]
+    )
+    if process.validation_rules:
+        headers = ("Action type", "Field", "Rule", "On failure", "Evidence", "Source")
+        rows = [_table_row([_paragraph(label) for label in headers], header=True)]
+        for rule in process.validation_rules:
+            rows.append(
+                _table_row(
+                    [
+                        _paragraph("Validation"),
+                        _paragraph(rule.field),
+                        _paragraph(rule.rule),
+                        _paragraph(rule.on_failure or "Open question"),
+                        _paragraph("Verified by BDD" if rule.evidence == "verified_by_bdd" else "Documented"),
+                        _paragraph(citations=_citations(rule.source_ids, references)),
+                    ]
+                )
+            )
+        content.extend([_heading("Validation rules"), {"type": "table", "content": cast(list[JsonValue], rows)}])
+
+    content.append(_heading("LiveDocs references"))
+    content.extend(_paragraph(f"[{number}] {title}", url) for number, title, url in references.values())
     if process.acceptance_criteria:
-        content.append(_paragraph("Acceptance criteria"))
+        content.append(_heading("Acceptance criteria"))
     for criterion in process.acceptance_criteria:
         content.append(
             _paragraph(
-                f"{criterion.title} — Given {criterion.given}. When {criterion.when}. Then {criterion.then}. "
-                f"[{', '.join(criterion.source_ids)}]"
+                f"{criterion.title} — Given {criterion.given} · When {criterion.when} · Then {criterion.then}",
+                citations=_citations(criterion.source_ids, references),
             )
         )
-    content.append(_paragraph("Sources"))
-    for source in draft.sources:
-        content.append(_paragraph(f"[{source.id}] {source.title} · {source.path} · {source.commit_sha}", source.url))
-    if draft.jira_context is not None:
-        issue = draft.jira_context
-        content.append(_paragraph(f"[{issue.source_id}] {issue.summary} · {issue.updated}", issue.url))
     questions = [
         *process.open_questions,
         *draft.limitations,
         *(f"Missing evidence for {kind}" for kind in draft.missing_evidence),
     ]
     if questions:
-        content.append(_paragraph("Open questions and evidence gaps"))
+        content.append(_heading("Open questions and evidence gaps"))
         content.extend(_paragraph(question) for question in questions if question.strip())
-    return {"type": "panel", "attrs": {"panelType": "info"}, "content": cast(list[JsonValue], content)}
+    content.extend([_paragraph(f"LiveDocs snapshot {draft.snapshot_id}"), _paragraph(f"BA process {_marker(run)}")])
+    return {"type": "expand", "attrs": {"title": process.title[:255]}, "content": cast(list[JsonValue], content)}

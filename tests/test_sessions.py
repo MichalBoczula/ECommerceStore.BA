@@ -1,9 +1,10 @@
 from asyncio import run
 from dataclasses import replace
 from datetime import datetime
+from hashlib import sha256
 from json import dumps, loads
 from os import getenv
-from uuid import UUID, uuid4
+from uuid import UUID, uuid4, uuid5
 from xml.etree.ElementTree import fromstring
 
 import pytest
@@ -16,9 +17,11 @@ from ecommerce_store_ba.api.app import create_app
 from ecommerce_store_ba.application.knowledge import EvidenceBundle
 from ecommerce_store_ba.application.run_errors import JiraUnavailableError, RunBusyError
 from ecommerce_store_ba.application.run_models import AgentReceipt, JiraContext, JiraReference, Run
+from ecommerce_store_ba.application.session_service import canonical_json
 from ecommerce_store_ba.domain.process import AcceptanceCriterion, Actor, ProcessDraft, Step, Transition
 from ecommerce_store_ba.domain.session import Exchange, Session
 from ecommerce_store_ba.infrastructure.foundry_client import FoundryProcessAgent
+from ecommerce_store_ba.infrastructure.jira_client import JiraClient, Node
 from ecommerce_store_ba.infrastructure.settings import Settings
 
 
@@ -371,6 +374,104 @@ class ProcessFixture:
         return process, AgentReceipt(name="ba", version="1", response_id="resp-1", model="gpt-6-luna")
 
 
+class DocumentedProcessFixture(ProcessFixture):
+    async def draft(self, evidence: EvidenceBundle, jira: JiraContext | None) -> tuple[ProcessDraft, AgentReceipt]:
+        process, receipt = await super().draft(evidence, jira)
+        steps = [
+            {**step.model_dump(), "action_type": action}
+            for step, action in zip(process.steps, ("request", "validation", "response", "response"), strict=True)
+        ]
+        documented = ProcessDraft.model_validate(
+            {
+                **process.model_dump(),
+                "steps": steps,
+                "description": [{"text": "A valid request creates a phone.", "sourceIds": ["scenario"]}],
+                "validation_rules": [
+                    {
+                        "stepId": "check",
+                        "field": "commonDescription.name",
+                        "rule": "Must contain non-whitespace text",
+                        "onFailure": None,
+                        "evidence": "documented",
+                        "sourceIds": ["policy"],
+                    }
+                ],
+            }
+        )
+        return documented, receipt
+
+
+def test_jira_renders_documented_draft_and_replaces_only_the_owned_block() -> None:
+    app = create_app(
+        knowledge_settings(),
+        MemoryRepository(),
+        knowledge_transport=MockTransport(knowledge_response),
+        run_repository=MemoryRuns(),
+        agent=DocumentedProcessFixture(),
+    )
+    with TestClient(app) as client:
+        session_url, evidence_id, _ = resolve_evidence(client)
+        prepared = client.put(
+            f"{session_url}/runs/{uuid4()}",
+            json={**REQUEST, "evidenceExchangeId": str(evidence_id)},
+            headers=HEADERS,
+        )
+        assert prepared.status_code == 200
+    data = prepared.json()
+    data.pop("draftSha256")
+    data.pop("status")
+    data["figjamUrl"] = "https://www.figma.com/board/BA123/Create-mobile-phone"
+    draft_run = Run.model_validate(data)
+    manual: Node = {"type": "paragraph", "content": [{"type": "text", "text": "Manual Jira notes"}]}
+    marker = f"BA process ba-run-{uuid5(draft_run.session_id, str(draft_run.id)).hex}"
+    legacy: Node = {
+        "type": "panel",
+        "attrs": {"panelType": "info"},
+        "content": [{"type": "paragraph", "content": [{"type": "text", "text": marker}]}],
+    }
+    description: Node = {"type": "doc", "version": 1, "content": [manual, legacy]}
+    writes: list[Node] = []
+
+    def upstream(request: Request) -> Response:
+        nonlocal description
+        if request.method == "GET":
+            return Response(
+                200,
+                json={
+                    "key": "STORE-12",
+                    "fields": {
+                        "summary": "Existing issue",
+                        "updated": "today",
+                        "description": description,
+                    },
+                },
+            )
+        assert request.method == "PUT"
+        description = loads(request.content)["fields"]["description"]
+        writes.append(description)
+        return Response(204)
+
+    async def publish() -> None:
+        async with AsyncClient(base_url="https://jira.example.test/", transport=MockTransport(upstream)) as client:
+            jira = JiraClient(client, "https://jira.example.test", "STORE", "10008")
+            await jira.update_issue("STORE-12", draft_run)
+            await jira.update_issue("STORE-12", draft_run)
+
+    run(publish())
+    (written,) = writes
+    blocks = written["content"]
+    assert isinstance(blocks, list) and len(blocks) == 2 and blocks[0] == manual
+    section = blocks[1]
+    assert isinstance(section, dict) and section["type"] == "expand"
+    content = section["content"]
+    assert isinstance(content, list)
+    table = next(node for node in content if isinstance(node, dict) and node["type"] == "table")
+    rendered = dumps(section)
+    assert "A valid request creates a phone." in rendered and "POST /mobile-phones" in rendered
+    assert draft_run.figjam_url is not None and draft_run.figjam_url in rendered and ALLURE_URL in rendered
+    assert "commonDescription.name" in dumps(table) and "Open question" in dumps(table)
+
+
 class JiraCreateThenLoseResponse:
     def __init__(self) -> None:
         self.creates = 0
@@ -455,6 +556,10 @@ def _exercise_run(client: TestClient) -> str:
     draft = prepared.json()
     assert draft["draft"]["evidenceExchangeId"] == str(evidence_id)
     assert draft["draft"]["process"]["steps"][1]["sourceIds"] == ["policy"]
+    legacy = draft["draft"]
+    assert "description" not in legacy["process"] and "validationRules" not in legacy["process"]
+    assert all("actionType" not in step for step in legacy["process"]["steps"])
+    assert draft["draftSha256"] == sha256(canonical_json(legacy).encode()).hexdigest()
     assert client.put(run_url, json=request, headers=HEADERS).json() == draft
     assert client.get(f"{run_url}/handoff", headers=HEADERS).status_code == 409
     bpmn = client.get(f"{run_url}/artifacts/process.bpmn", headers=HEADERS)
@@ -462,6 +567,10 @@ def _exercise_run(client: TestClient) -> str:
     xml = fromstring(bpmn.content)
     assert len(xml.findall(".//{*}exclusiveGateway")) == 1
     assert len(xml.findall(".//{*}BPMNEdge")) == 3
+    exported = client.get(f"{run_url}/artifacts/evidence.json", headers=HEADERS)
+    assert exported.status_code == 200
+    assert exported.headers["Content-Disposition"] == 'attachment; filename="evidence.json"'
+    assert exported.json() == evidence.json()["response"]
     approval = {"draftSha256": draft["draftSha256"]}
     claim = client.post(f"{run_url}/figjam", json=approval, headers=HEADERS)
     assert claim.json()["claimed"] is True

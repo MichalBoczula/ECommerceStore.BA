@@ -25,12 +25,14 @@ All run routes use the existing BA `X-Api-Key`. Paths below are relative to `/ap
 | --- | --- |
 | `PUT` run root | Send `service`, `method`, `path`, and optionally `evidenceExchangeId`. With an evidence ID, BA reads that earlier capture. Otherwise it resolves and persists the operation evidence. |
 | `GET` run root | Read the draft, `draftSha256`, snapshot, source records, agent version and publication state. |
-| `GET /artifacts/{name}` | Download `flow.json`, `process.bpmn` or `process.mmd`. The BPMN file includes lanes, conditions and diagram coordinates. |
+| `GET /artifacts/{name}` | Download `flow.json`, `process.bpmn`, `process.mmd` or `evidence.json`. BPMN includes lanes, conditions and diagram coordinates. The evidence export contains the original Knowledge bundle captured for the run. |
 | `POST /figjam` | Approve the draft by its `draftSha256` and claim one diagram generation. Use the returned `arguments` with Figma MCP when `claimed` is true. |
 | `PUT /publication` | Send the approved `draftSha256` and the resulting `figjamUrl` pointing to the editable board. The call saves that link and creates or updates the Jira issue. |
 | `GET /handoff` | Read the published flow for QA with the evidence exchange ID, pinned snapshot, citations, approval, Jira issue and FigJam board. |
 
 Create a `model-flow` session first. An optional `jiraIssueKey` tells BA to read that Jira issue's requirements for the draft and publish into the same issue. BA adds its versioned section to the description. With no issue key, publication creates an issue in the configured project. An approved existing FigJam board link can be submitted directly to publication.
+
+Expand the generated section in Jira to see the endpoint, flow description, FigJam link, validation table and numbered evidence links. Validation rows distinguish documented rules from behavior confirmed by a passing BDD scenario. Use the BA API artifact route for the BPMN file and the pinned RAG evidence.
 
 ## Use the run CLI
 
