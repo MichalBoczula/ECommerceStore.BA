@@ -8,12 +8,17 @@ Start with `products`, `POST /mobile-phones`. A BA run resolves the operation ag
 | --- | --- |
 | BA API and MongoDB | `BA_API_KEY`, `BA_MONGODB_URI`, optionally `BA_MONGODB_DATABASE` |
 | Knowledge Assistant | `BA_KNOWLEDGE_API_URL`, `BA_KNOWLEDGE_API_KEY` |
-| Azure Foundry | `BA_FOUNDRY_PROJECT_ENDPOINT`, `BA_FOUNDRY_AGENT_NAME`, `BA_FOUNDRY_AGENT_VERSION`, optionally `BA_FOUNDRY_MAX_OUTPUT_TOKENS` |
+| Azure Foundry | `BA_FOUNDRY_PROJECT_ENDPOINT`, `BA_FOUNDRY_AGENT_NAME`, `BA_FOUNDRY_AGENT_VERSION`, `BA_FOUNDRY_AGENT_MODE` (defaults to `prompt`), optionally `BA_FOUNDRY_MAX_OUTPUT_TOKENS` in prompt mode |
+| Hosted-agent tracing | `APPLICATIONINSIGHTS_CONNECTION_STRING`, pointing to Application Insights backed by the DEV Log Analytics workspace |
 | Jira Cloud | `BA_JIRA_SITE_URL`, `BA_JIRA_EMAIL`, `BA_JIRA_API_TOKEN`, `BA_JIRA_PROJECT_KEY`, `BA_JIRA_ISSUE_TYPE_ID`, optionally `BA_JIRA_API_URL` |
 | CLI | `BA_BASE_URL` defaults to `http://localhost:8082`. It uses `BA_API_KEY` as its caller credential. |
 | FigJam | Sign in to Figma MCP in a supported client such as Codex. The client calls `generate_diagram`. |
 
 Use the Foundry project URL ending in `/api/projects/<project>`. With your Azure CLI login, run `uv run --locked python scripts/create_foundry_agent.py` to create a version of `ecommerce-business-analyst` on the `gpt-6-luna` deployment. The script prints the agent name and version to configure. Set the version before starting BA. A deployed BA app uses its managed identity with **Azure AI User** on the Foundry project. For a local Foundry call, run BA with `uv` on the machine with your Azure CLI login and a reachable MongoDB URI.
+
+For the containerized Foundry agent, set `BA_FOUNDRY_AGENT_MODE=hosted`, the Hosted Agent name, and its deployed version. BA calls the agent's Responses endpoint with `x-agent-version-override`. Grant the BA API identity invoke access to the Hosted Agent endpoint. The Hosted Agent controls its own model and token budget.
+
+For a run in hosted mode, the BA API sends `traceparent` and `x-client-run-id`. It records the `ba.hosted_agent` dependency span with `ba.run_id`, the Foundry request ID when available, HTTP status, and agent version. Look up `ba.run_id` in Log Analytics to find the API and runtime spans. The span omits request evidence and generated drafts.
 
 Set `BA_JIRA_SITE_URL` to the Jira site root for issue links. For a scoped Jira token, set `BA_JIRA_API_URL` to `https://api.atlassian.com/ex/jira/<cloud-id>`. Select the target project and a create-screen issue type that accepts Summary, Description and Labels. The Jira identity needs Browse Projects, Create Issues and, for an existing issue, Edit Issues in that project.
 

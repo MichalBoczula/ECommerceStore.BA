@@ -1,13 +1,19 @@
+from asyncio import to_thread
 from collections.abc import AsyncGenerator
 from contextlib import AsyncExitStack, asynccontextmanager
 from hmac import compare_digest
+from os import getenv
 from typing import Annotated, Any, cast
 from uuid import UUID
 
 from azure.identity import DefaultAzureCredential, get_bearer_token_provider
+from azure.monitor.opentelemetry.exporter import AzureMonitorTraceExporter
 from fastapi import APIRouter, Body, Depends, FastAPI, Security
 from fastapi.security import APIKeyHeader
 from httpx2 import AsyncBaseTransport, AsyncClient, BasicAuth
+from opentelemetry.sdk.resources import Resource
+from opentelemetry.sdk.trace import TracerProvider
+from opentelemetry.sdk.trace.export import BatchSpanProcessor
 from pymongo import AsyncMongoClient
 from pymongo.errors import PyMongoError
 from starlette.requests import Request
@@ -255,12 +261,23 @@ async def _foundry(config: Settings, stack: AsyncExitStack) -> ProcessAgent | No
     client = await stack.enter_async_context(
         AsyncClient(base_url=str(config.foundry_project_endpoint).rstrip("/") + "/", timeout=90, follow_redirects=False)
     )
+    hosted = config.foundry_agent_mode == "hosted"
+    tracer = None
+    if hosted:
+        provider = TracerProvider(resource=Resource({"service.name": "ecommerce-store-ba-api"}), shutdown_on_exit=False)
+        stack.push_async_callback(to_thread, provider.shutdown)
+        if connection_string := getenv("APPLICATIONINSIGHTS_CONNECTION_STRING"):
+            exporter = AzureMonitorTraceExporter(connection_string=connection_string)
+            provider.add_span_processor(BatchSpanProcessor(exporter))
+        tracer = provider.get_tracer("ecommerce_store_ba.foundry")
     return FoundryProcessAgent(
         client,
         get_bearer_token_provider(credential, FOUNDRY_SCOPE),
         config.foundry_agent_name,
         config.foundry_agent_version,
         config.foundry_max_output_tokens,
+        hosted=hosted,
+        tracer=tracer,
     )
 
 
