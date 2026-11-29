@@ -75,7 +75,9 @@ class Run(ProcessModel):
 
 
 class ProcessAgent(Protocol):
-    async def draft(self, evidence: EvidenceBundle, jira: JiraContext | None) -> tuple[ProcessDraft, AgentReceipt]: ...
+    async def draft(
+        self, evidence: EvidenceBundle, jira: JiraContext | None, *, run_id: UUID
+    ) -> tuple[ProcessDraft, AgentReceipt]: ...
 
 
 class JiraPublisher(Protocol):

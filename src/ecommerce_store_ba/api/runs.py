@@ -4,6 +4,8 @@ from typing import Annotated, Literal, cast
 from uuid import UUID
 
 from fastapi import APIRouter, Body, Depends, Request, Response
+from opentelemetry.context import attach, detach, get_current
+from opentelemetry.trace.propagation.tracecontext import TraceContextTextMapPropagator
 from pydantic import AnyHttpUrl, Field, computed_field, field_validator
 
 from ecommerce_store_ba.api.contracts import ApiModel
@@ -88,6 +90,7 @@ def run_router(authorize: Callable[..., Awaitable[None]]) -> APIRouter:
     async def prepare(
         session_id: UUID,
         run_id: UUID,
+        request: Request,
         body: Annotated[
             RunRequest,
             Body(
@@ -110,7 +113,12 @@ def run_router(authorize: Callable[..., Awaitable[None]]) -> APIRouter:
         indicates a snapshot selection problem. `503 agent_unavailable` indicates a Foundry configuration or
         request failure. A draft is ready for human review before publication.
         """
-        return RunResponse.from_run(await service.prepare(session_id, run_id, body))
+        parent = TraceContextTextMapPropagator().extract(request.headers, context=get_current())
+        token = attach(parent)
+        try:
+            return RunResponse.from_run(await service.prepare(session_id, run_id, body))
+        finally:
+            detach(token)
 
     @router.get("/{run_id}", summary="Review a saved BA run", responses=problem_responses(400, 401, 404, 503))
     async def review(session_id: UUID, run_id: UUID, service: Annotated[RunService, Depends(_service)]) -> RunResponse:
