@@ -58,7 +58,6 @@ class FoundryProcessAgent:
         try:
             response = await self._client.post(
                 "openai/v1/responses",
-                params={"api-version": "v1"},
                 headers={"Authorization": f"Bearer {await to_thread(self._token)}"},
                 json={
                     "agent_reference": {"type": "agent_reference", "name": self._name, "version": self._version},
