@@ -1,6 +1,7 @@
 from re import fullmatch
+from typing import Literal, Self
 
-from pydantic import AnyHttpUrl, Field, SecretStr, field_validator
+from pydantic import AnyHttpUrl, Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -12,6 +13,7 @@ class Settings(BaseSettings):
     knowledge_api_url: AnyHttpUrl | None = None
     knowledge_api_key: SecretStr = SecretStr("")
     foundry_project_endpoint: AnyHttpUrl | None = None
+    foundry_agent_mode: Literal["prompt", "hosted"] = "prompt"
     foundry_agent_name: str = Field(default="ecommerce-business-analyst", min_length=1, max_length=63)
     foundry_agent_version: str | None = Field(default=None, min_length=1, max_length=64)
     foundry_max_output_tokens: int = Field(default=6000, ge=256, le=16000)
@@ -40,3 +42,13 @@ class Settings(BaseSettings):
         ):
             raise ValueError("Supply the Azure Foundry project endpoint.")
         return url
+
+    @model_validator(mode="after")
+    def validate_hosted_agent(self) -> Self:
+        if self.foundry_agent_mode == "hosted" and (
+            self.foundry_project_endpoint is None
+            or not fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,62}", self.foundry_agent_name)
+            or not fullmatch(r"[A-Za-z0-9_.-]{1,64}", self.foundry_agent_version or "")
+        ):
+            raise ValueError("Hosted mode needs a Foundry project endpoint, an agent name and a version.")
+        return self

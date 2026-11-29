@@ -10,6 +10,10 @@ from xml.etree.ElementTree import fromstring
 import pytest
 from fastapi.testclient import TestClient
 from httpx2 import AsyncClient, MockTransport, Request, Response
+from opentelemetry.sdk.trace import TracerProvider
+from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+from opentelemetry.trace import SpanKind, StatusCode
 from pydantic import AnyHttpUrl, JsonValue, SecretStr
 from pymongo import MongoClient
 
@@ -340,7 +344,9 @@ class ProcessFixture:
         self.calls = 0
         self.source_id = source_id
 
-    async def draft(self, evidence: EvidenceBundle, jira: JiraContext | None) -> tuple[ProcessDraft, AgentReceipt]:
+    async def draft(
+        self, evidence: EvidenceBundle, jira: JiraContext | None, *, run_id: UUID | None = None
+    ) -> tuple[ProcessDraft, AgentReceipt]:
         self.calls += 1
         assert evidence.snapshot_id == SNAPSHOT_ID
         source_ids = [self.source_id]
@@ -375,8 +381,10 @@ class ProcessFixture:
 
 
 class DocumentedProcessFixture(ProcessFixture):
-    async def draft(self, evidence: EvidenceBundle, jira: JiraContext | None) -> tuple[ProcessDraft, AgentReceipt]:
-        process, receipt = await super().draft(evidence, jira)
+    async def draft(
+        self, evidence: EvidenceBundle, jira: JiraContext | None, *, run_id: UUID | None = None
+    ) -> tuple[ProcessDraft, AgentReceipt]:
+        process, receipt = await super().draft(evidence, jira, run_id=run_id)
         steps = [
             {**step.model_dump(), "action_type": action}
             for step, action in zip(process.steps, ("request", "validation", "response", "response"), strict=True)
@@ -544,6 +552,94 @@ def test_foundry_agent_uses_explicit_messages_and_validates_json_output() -> Non
             assert await agent.draft(evidence, None) == (expected, receipt)
 
     run(exercise())
+
+
+@pytest.mark.parametrize(
+    ("response_status", "model_state", "expected_status"),
+    [(200, "completed", 200), (200, "incomplete", 502), (403, "failed", 503)],
+)
+def test_hosted_agent_uses_pinned_endpoint_and_correlates_run(
+    response_status: int, model_state: str, expected_status: int
+) -> None:
+    trace_id = "4bf92f3577b34da6a3ce929d0e0e4736"
+    parent_id = "00f067aa0ba902b7"
+    execution_id = uuid4()
+    expected: ProcessDraft | None = None
+    captured_traceparents: list[str] = []
+
+    def upstream(request: Request) -> Response:
+        assert expected is not None
+        assert request.url.path == "/api/projects/store/agents/ba-hosted/endpoint/protocols/openai/responses"
+        assert str(request.url.params) == "api-version=v1"
+        assert request.headers["Authorization"] == "Bearer test-token"
+        assert request.headers["x-agent-version-override"] == "2"
+        assert request.headers["x-client-run-id"] == str(execution_id)
+        captured_traceparents.append(request.headers["traceparent"])
+        body = loads(request.content)
+        assert set(body) == {"input", "store", "stream"}
+        assert body["store"] is body["stream"] is False
+        assert loads(body["input"])["knowledgeEvidence"]["snapshotId"] == SNAPSHOT_ID
+        return Response(
+            response_status,
+            headers={"x-ms-request-id": "test-provider-request"},
+            json={
+                "id": "resp-hosted",
+                "model": "gpt-6-luna",
+                "status": model_state,
+                "output": [
+                    {
+                        "type": "message",
+                        "content": [{"type": "output_text", "text": expected.model_dump_json(by_alias=True)}],
+                    }
+                ],
+            },
+        )
+
+    provider = TracerProvider(shutdown_on_exit=False)
+    exporter = InMemorySpanExporter()
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    transport = AsyncClient(base_url="https://foundry.test/api/projects/store/", transport=MockTransport(upstream))
+    agent = FoundryProcessAgent(
+        transport, lambda: "test-token", "ba-hosted", "2", 6000, hosted=True, tracer=provider.get_tracer("ba-test")
+    )
+    app = create_app(
+        knowledge_settings(),
+        MemoryRepository(),
+        knowledge_transport=MockTransport(knowledge_response),
+        run_repository=MemoryRuns(),
+        agent=agent,
+    )
+    try:
+        with TestClient(app) as client:
+            session, evidence_id, resolved = resolve_evidence(client)
+            evidence = EvidenceBundle.model_validate(resolved.json()["response"])
+            expected, _ = run(DocumentedProcessFixture().draft(evidence, None))
+            response = client.put(
+                f"{session}/runs/{execution_id}",
+                json={**REQUEST, "evidenceExchangeId": str(evidence_id)},
+                headers={**HEADERS, "traceparent": f"00-{trace_id}-{parent_id}-01"},
+            )
+    finally:
+        run(transport.aclose())
+        provider.shutdown()
+
+    assert response.status_code == expected_status, response.text
+    if expected_status == 200:
+        assert response.json()["draft"]["agent"]["version"] == "2"
+        assert response.json()["draft"]["process"]["validationRules"][0]["stepId"] == "check"
+    else:
+        assert response.json()["code"] == ("agent_invalid_response" if expected_status == 502 else "agent_unavailable")
+
+    (span,) = exporter.get_finished_spans()
+    assert span.name == "ba.hosted_agent" and span.kind == SpanKind.CLIENT
+    assert span.context is not None and span.parent is not None
+    assert span.context.trace_id == int(trace_id, 16) and span.parent.span_id == int(parent_id, 16)
+    assert captured_traceparents == [f"00-{trace_id}-{span.context.span_id:016x}-01"]
+    assert span.attributes and span.attributes["ba.run_id"] == str(execution_id)
+    assert span.attributes["ba.provider_request_id"] == "test-provider-request"
+    assert span.attributes["http.response.status_code"] == response_status
+    assert span.status.status_code == (StatusCode.OK if expected_status == 200 else StatusCode.ERROR)
+    assert "commonDescription" not in str(span.attributes) and not span.events
 
 
 def _exercise_run(client: TestClient) -> str:

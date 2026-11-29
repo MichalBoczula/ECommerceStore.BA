@@ -74,7 +74,7 @@ class RunService:
                 if self._jira is None:
                     raise JiraUnavailableError
                 jira_context = await self._jira.context(session.jira_issue_key)
-            process, receipt = await self._agent.draft(evidence, jira_context)
+            process, receipt = await self._agent.draft(evidence, jira_context, run_id=run.id)
             source_ids = {source.id for source in evidence.sources}
             if jira_context is not None:
                 source_ids.add(jira_context.source_id)

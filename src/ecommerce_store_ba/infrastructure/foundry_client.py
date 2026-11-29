@@ -2,10 +2,13 @@ from asyncio import to_thread
 from collections.abc import Callable
 from logging import getLogger
 from typing import Annotated
+from uuid import UUID
 
 from azure.core.exceptions import AzureError
 from httpx2 import AsyncClient, RequestError
-from pydantic import BaseModel, Field, ValidationError
+from opentelemetry.trace import Span, SpanKind, StatusCode, Tracer, get_tracer
+from opentelemetry.trace.propagation.tracecontext import TraceContextTextMapPropagator
+from pydantic import BaseModel, Field, JsonValue, ValidationError
 
 from ecommerce_store_ba.application.knowledge import EvidenceBundle
 from ecommerce_store_ba.application.run_errors import AgentResponseError, AgentUnavailableError
@@ -36,50 +39,115 @@ class _Response(BaseModel):
 
 class FoundryProcessAgent:
     def __init__(
-        self, client: AsyncClient, token: Callable[[], str], name: str, version: str, max_output_tokens: int
+        self,
+        client: AsyncClient,
+        token: Callable[[], str],
+        name: str,
+        version: str,
+        max_output_tokens: int,
+        *,
+        hosted: bool = False,
+        tracer: Tracer | None = None,
     ) -> None:
         self._client = client
         self._token = token
         self._name = name
         self._version = version
         self._max_output_tokens = max_output_tokens
+        self._hosted = hosted
+        self._tracer = tracer or get_tracer(__name__)
 
-    async def draft(self, evidence: EvidenceBundle, jira: JiraContext | None) -> tuple[ProcessDraft, AgentReceipt]:
-        payload = {
-            "knowledgeEvidence": evidence.model_dump(mode="json", by_alias=True),
-            "jiraRequirements": (
-                {"sourceId": jira.source_id, **jira.model_dump(mode="json", by_alias=True)}
-                if jira is not None
-                else None
-            ),
-        }
+    async def draft(
+        self, evidence: EvidenceBundle, jira: JiraContext | None, *, run_id: UUID | None = None
+    ) -> tuple[ProcessDraft, AgentReceipt]:
+        payload = canonical_json(
+            {
+                "knowledgeEvidence": evidence.model_dump(mode="json", by_alias=True),
+                "jiraRequirements": (
+                    {"sourceId": jira.source_id, **jira.model_dump(mode="json", by_alias=True)}
+                    if jira is not None
+                    else None
+                ),
+            }
+        )
+        if self._hosted:
+            return await self._draft_hosted(payload, run_id)
         # Foundry rejects text.format overrides when a saved agent is specified.
         schema = canonical_json(ProcessDraft.model_json_schema(by_alias=True))
+        return await self._request(
+            "openai/v1/responses",
+            {
+                "agent_reference": {"type": "agent_reference", "name": self._name, "version": self._version},
+                "input": [
+                    {
+                        "type": "message",
+                        "role": "developer",
+                        "content": (
+                            "Return exactly one JSON object matching this schema, without Markdown "
+                            f"or surrounding text.\n{schema}"
+                        ),
+                    },
+                    {"type": "message", "role": "user", "content": payload},
+                ],
+                "tool_choice": "none",
+                "store": False,
+                "max_output_tokens": self._max_output_tokens,
+            },
+        )
+
+    async def _draft_hosted(self, payload: str, run_id: UUID | None) -> tuple[ProcessDraft, AgentReceipt]:
+        with self._tracer.start_as_current_span(
+            "ba.hosted_agent",
+            kind=SpanKind.CLIENT,
+            attributes={"gen_ai.agent.name": self._name, "ba.agent_version": self._version},
+            record_exception=False,
+            set_status_on_exception=False,
+        ) as span:
+            headers = {"x-agent-version-override": self._version}
+            if run_id is not None:
+                headers["x-client-run-id"] = str(run_id)
+                span.set_attribute("ba.run_id", str(run_id))
+            TraceContextTextMapPropagator().inject(headers)
+            try:
+                draft, receipt = await self._request(
+                    f"agents/{self._name}/endpoint/protocols/openai/responses",
+                    {"input": payload, "store": False, "stream": False},
+                    params={"api-version": "v1"},
+                    headers=headers,
+                    span=span,
+                )
+            except (AgentResponseError, AgentUnavailableError) as error:
+                span.set_attribute("error.type", type(error).__name__)
+                span.set_status(StatusCode.ERROR)
+                raise
+            span.set_attribute("gen_ai.response.id", receipt.response_id)
+            span.set_attribute("gen_ai.response.model", receipt.model)
+            span.set_status(StatusCode.OK)
+            return draft, receipt
+
+    async def _request(
+        self,
+        path: str,
+        body: dict[str, JsonValue],
+        *,
+        params: dict[str, str] | None = None,
+        headers: dict[str, str] | None = None,
+        span: Span | None = None,
+    ) -> tuple[ProcessDraft, AgentReceipt]:
         try:
             response = await self._client.post(
-                "openai/v1/responses",
-                headers={"Authorization": f"Bearer {await to_thread(self._token)}"},
-                json={
-                    "agent_reference": {"type": "agent_reference", "name": self._name, "version": self._version},
-                    "input": [
-                        {
-                            "type": "message",
-                            "role": "developer",
-                            "content": (
-                                "Return exactly one JSON object matching this schema, without Markdown "
-                                f"or surrounding text.\n{schema}"
-                            ),
-                        },
-                        {"type": "message", "role": "user", "content": canonical_json(payload)},
-                    ],
-                    "tool_choice": "none",
-                    "store": False,
-                    "max_output_tokens": self._max_output_tokens,
-                },
+                path,
+                params=params,
+                headers={**(headers or {}), "Authorization": f"Bearer {await to_thread(self._token)}"},
+                json=body,
             )
         except (AzureError, RequestError) as exc:
             logger.warning("Foundry process agent request failed: %s", type(exc).__name__)
             raise AgentUnavailableError from None
+        if span is not None:
+            span.set_attribute("http.response.status_code", response.status_code)
+            if request_id := response.headers.get("x-ms-request-id") or response.headers.get("x-request-id"):
+                span.set_attribute("ba.provider_request_id", request_id)
         if not response.is_success:
             logger.warning("Foundry process agent request failed: HTTP %s", response.status_code)
             raise AgentUnavailableError
