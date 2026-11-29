@@ -50,6 +50,12 @@ class RunService:
             raise RunNotFoundError
         return run
 
+    async def evidence_artifact(self, run: Run) -> str:
+        if run.draft is None:
+            raise RunNotReadyError
+        exchange = await self._sessions.get_exchange(run.session_id, run.draft.evidence_exchange_id)
+        return exchange.response_json
+
     async def prepare(self, session_id: UUID, run_id: UUID, request: RunRequest) -> Run:
         session = await self._sessions.get(session_id)
         run = await self._runs.put(Run(id=run_id, session_id=session_id, request=request, created_at=datetime.now(UTC)))

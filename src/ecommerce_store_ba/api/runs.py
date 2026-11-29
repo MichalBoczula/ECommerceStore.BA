@@ -175,11 +175,11 @@ def run_router(authorize: Callable[..., Awaitable[None]]) -> APIRouter:
     async def artifact(
         session_id: UUID,
         run_id: UUID,
-        name: Literal["flow.json", "process.bpmn", "process.mmd"],
+        name: Literal["flow.json", "process.bpmn", "process.mmd", "evidence.json"],
         service: Annotated[RunService, Depends(_service)],
     ) -> Response:
-        """Download `flow.json` for the saved run, `process.bpmn` for the BPMN XML, or `process.mmd` for the
-        Mermaid source. The run must have a draft. Before that it returns `409 run_not_ready`.
+        """Download the saved run (`flow.json`), BPMN XML (`process.bpmn`), Mermaid source (`process.mmd`),
+        or the pinned Knowledge evidence (`evidence.json`). Before the run has a draft this returns `409 run_not_ready`.
         """
         run = await service.get(session_id, run_id)
         if run.draft is None:
@@ -191,6 +191,8 @@ def run_router(authorize: Callable[..., Awaitable[None]]) -> APIRouter:
             )
         if name == "process.bpmn":
             return Response(run.draft.bpmn, media_type="application/xml", headers=headers)
+        if name == "evidence.json":
+            return Response(await service.evidence_artifact(run), media_type="application/json", headers=headers)
         return Response(run.draft.mermaid, media_type="text/plain", headers=headers)
 
     @router.get(
