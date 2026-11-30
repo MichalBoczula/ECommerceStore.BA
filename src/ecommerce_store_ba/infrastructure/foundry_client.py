@@ -15,6 +15,7 @@ from ecommerce_store_ba.application.run_errors import AgentResponseError, AgentU
 from ecommerce_store_ba.application.run_models import AgentReceipt, JiraContext
 from ecommerce_store_ba.application.session_service import canonical_json
 from ecommerce_store_ba.domain.process import ProcessDraft
+from ecommerce_store_ba.infrastructure.settings import ProcessAgentMode
 
 FOUNDRY_SCOPE = "https://ai.azure.com/.default"
 logger = getLogger(__name__)
@@ -41,12 +42,12 @@ class FoundryProcessAgent:
     def __init__(
         self,
         client: AsyncClient,
-        token: Callable[[], str],
+        token: Callable[[], str] | None,
         name: str,
         version: str,
         max_output_tokens: int,
         *,
-        hosted: bool = False,
+        mode: ProcessAgentMode = "prompt",
         tracer: Tracer | None = None,
     ) -> None:
         self._client = client
@@ -54,7 +55,7 @@ class FoundryProcessAgent:
         self._name = name
         self._version = version
         self._max_output_tokens = max_output_tokens
-        self._hosted = hosted
+        self._mode = mode
         self._tracer = tracer or get_tracer(__name__)
 
     async def draft(
@@ -70,8 +71,8 @@ class FoundryProcessAgent:
                 ),
             }
         )
-        if self._hosted:
-            return await self._draft_hosted(payload, run_id)
+        if self._mode != "prompt":
+            return await self._draft_responses(payload, run_id)
         # Foundry rejects text.format overrides when a saved agent is specified.
         schema = canonical_json(ProcessDraft.model_json_schema(by_alias=True))
         return await self._request(
@@ -95,24 +96,25 @@ class FoundryProcessAgent:
             },
         )
 
-    async def _draft_hosted(self, payload: str, run_id: UUID | None) -> tuple[ProcessDraft, AgentReceipt]:
+    async def _draft_responses(self, payload: str, run_id: UUID | None) -> tuple[ProcessDraft, AgentReceipt]:
+        hosted = self._mode == "hosted"
         with self._tracer.start_as_current_span(
-            "ba.hosted_agent",
+            "ba.hosted_agent" if hosted else "ba.container_app_agent",
             kind=SpanKind.CLIENT,
             attributes={"gen_ai.agent.name": self._name, "ba.agent_version": self._version},
             record_exception=False,
             set_status_on_exception=False,
         ) as span:
-            headers = {"x-agent-version-override": self._version}
+            headers = {"x-agent-version-override": self._version} if hosted else {}
             if run_id is not None:
                 headers["x-client-run-id"] = str(run_id)
                 span.set_attribute("ba.run_id", str(run_id))
             TraceContextTextMapPropagator().inject(headers)
             try:
                 draft, receipt = await self._request(
-                    f"agents/{self._name}/endpoint/protocols/openai/responses",
+                    f"agents/{self._name}/endpoint/protocols/openai/responses" if hosted else "responses",
                     {"input": payload, "store": False, "stream": False},
-                    params={"api-version": "v1"},
+                    params={"api-version": "v1"} if hosted else None,
                     headers=headers,
                     span=span,
                 )
@@ -135,21 +137,24 @@ class FoundryProcessAgent:
         span: Span | None = None,
     ) -> tuple[ProcessDraft, AgentReceipt]:
         try:
+            request_headers = dict(headers or {})
+            if self._token is not None:
+                request_headers["Authorization"] = f"Bearer {await to_thread(self._token)}"
             response = await self._client.post(
                 path,
                 params=params,
-                headers={**(headers or {}), "Authorization": f"Bearer {await to_thread(self._token)}"},
+                headers=request_headers,
                 json=body,
             )
         except (AzureError, RequestError) as exc:
-            logger.warning("Foundry process agent request failed: %s", type(exc).__name__)
+            logger.warning("BA process agent request failed (%s): %s", self._mode, type(exc).__name__)
             raise AgentUnavailableError from None
         if span is not None:
             span.set_attribute("http.response.status_code", response.status_code)
             if request_id := response.headers.get("x-ms-request-id") or response.headers.get("x-request-id"):
                 span.set_attribute("ba.provider_request_id", request_id)
         if not response.is_success:
-            logger.warning("Foundry process agent request failed: HTTP %s", response.status_code)
+            logger.warning("BA process agent request failed (%s): HTTP %s", self._mode, response.status_code)
             raise AgentUnavailableError
         try:
             result = _Response.model_validate_json(response.content)

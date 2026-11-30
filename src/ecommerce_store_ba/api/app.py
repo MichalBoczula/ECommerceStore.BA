@@ -96,7 +96,11 @@ def create_app(
             app.state.evidence_service = evidence
             app.state.run_service = (
                 RunService(
-                    sessions, evidence, runs, agent or await _foundry(config, stack), jira or await _jira(config, stack)
+                    sessions,
+                    evidence,
+                    runs,
+                    agent or await _process_agent(config, stack),
+                    jira or await _jira(config, stack),
                 )
                 if runs is not None
                 else None
@@ -254,16 +258,20 @@ def create_app(
     return app
 
 
-async def _foundry(config: Settings, stack: AsyncExitStack) -> ProcessAgent | None:
-    if config.foundry_project_endpoint is None or config.foundry_agent_version is None:
+async def _process_agent(config: Settings, stack: AsyncExitStack) -> ProcessAgent | None:
+    container_app = config.foundry_agent_mode == "container_app"
+    origin = config.process_agent_url if container_app else config.foundry_project_endpoint
+    if origin is None or config.foundry_agent_version is None:
         return None
-    credential = stack.enter_context(DefaultAzureCredential())
+    token = None
+    if not container_app:
+        credential = stack.enter_context(DefaultAzureCredential())
+        token = get_bearer_token_provider(credential, FOUNDRY_SCOPE)
     client = await stack.enter_async_context(
-        AsyncClient(base_url=str(config.foundry_project_endpoint).rstrip("/") + "/", timeout=90, follow_redirects=False)
+        AsyncClient(base_url=str(origin).rstrip("/") + "/", timeout=90, follow_redirects=False)
     )
-    hosted = config.foundry_agent_mode == "hosted"
     tracer = None
-    if hosted:
+    if config.foundry_agent_mode != "prompt":
         provider = TracerProvider(resource=Resource({"service.name": "ecommerce-store-ba-api"}), shutdown_on_exit=False)
         stack.push_async_callback(to_thread, provider.shutdown)
         if connection_string := getenv("APPLICATIONINSIGHTS_CONNECTION_STRING"):
@@ -272,11 +280,11 @@ async def _foundry(config: Settings, stack: AsyncExitStack) -> ProcessAgent | No
         tracer = provider.get_tracer("ecommerce_store_ba.foundry")
     return FoundryProcessAgent(
         client,
-        get_bearer_token_provider(credential, FOUNDRY_SCOPE),
+        token,
         config.foundry_agent_name,
         config.foundry_agent_version,
         config.foundry_max_output_tokens,
-        hosted=hosted,
+        mode=config.foundry_agent_mode,
         tracer=tracer,
     )
 

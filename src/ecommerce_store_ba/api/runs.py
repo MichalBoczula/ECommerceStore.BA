@@ -106,7 +106,7 @@ def run_router(authorize: Callable[..., Awaitable[None]]) -> APIRouter:
     ) -> RunResponse:
         """Use a caller-generated `run_id` UUID. BA resolves Knowledge evidence for the operation or reuses the
         matching exchange supplied as `evidenceExchangeId`. If the session references a Jira issue, BA reads its
-        requirements before asking the configured Foundry agent for a process draft.
+        requirements before asking the configured BA agent for a process draft.
 
         The saved draft contains steps, acceptance criteria, open questions, sources and diagram exports.
         Retry with the same `run_id` and body to reuse work already saved. `409 knowledge_snapshot_unavailable`
