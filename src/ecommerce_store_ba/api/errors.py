@@ -89,7 +89,7 @@ ERRORS: dict[type[Exception], ErrorSpec] = {
     RunEvidenceError: ErrorSpec(
         409, "run_evidence_mismatch", "The run needs operation evidence from its pinned snapshot."
     ),
-    AgentUnavailableError: ErrorSpec(503, "agent_unavailable", "The Foundry process agent is unavailable."),
+    AgentUnavailableError: ErrorSpec(503, "agent_unavailable", "The process agent is unavailable."),
     AgentResponseError: ErrorSpec(
         502, "agent_invalid_response", "Foundry returned an invalid process draft or sources."
     ),

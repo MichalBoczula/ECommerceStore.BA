@@ -26,7 +26,7 @@ from ecommerce_store_ba.domain.process import AcceptanceCriterion, Actor, Proces
 from ecommerce_store_ba.domain.session import Exchange, Session
 from ecommerce_store_ba.infrastructure.foundry_client import FoundryProcessAgent
 from ecommerce_store_ba.infrastructure.jira_client import JiraClient, Node
-from ecommerce_store_ba.infrastructure.settings import Settings
+from ecommerce_store_ba.infrastructure.settings import ProcessAgentMode, Settings
 
 
 class MemoryRepository:
@@ -558,8 +558,9 @@ def test_foundry_agent_uses_explicit_messages_and_validates_json_output() -> Non
     ("response_status", "model_state", "expected_status"),
     [(200, "completed", 200), (200, "incomplete", 502), (403, "failed", 503)],
 )
-def test_hosted_agent_uses_pinned_endpoint_and_correlates_run(
-    response_status: int, model_state: str, expected_status: int
+@pytest.mark.parametrize("mode", ["hosted", "container_app"])
+def test_responses_agent_uses_configured_endpoint_and_correlates_run(
+    response_status: int, model_state: str, expected_status: int, mode: ProcessAgentMode
 ) -> None:
     trace_id = "4bf92f3577b34da6a3ce929d0e0e4736"
     parent_id = "00f067aa0ba902b7"
@@ -569,10 +570,17 @@ def test_hosted_agent_uses_pinned_endpoint_and_correlates_run(
 
     def upstream(request: Request) -> Response:
         assert expected is not None
-        assert request.url.path == "/api/projects/store/agents/ba-hosted/endpoint/protocols/openai/responses"
-        assert str(request.url.params) == "api-version=v1"
-        assert request.headers["Authorization"] == "Bearer test-token"
-        assert request.headers["x-agent-version-override"] == "2"
+        if mode == "hosted":
+            assert request.url.path == "/api/projects/store/agents/ba-agent/endpoint/protocols/openai/responses"
+            assert str(request.url.params) == "api-version=v1"
+            assert request.headers["Authorization"] == "Bearer test-token"
+            assert request.headers["x-agent-version-override"] == "2"
+        else:
+            assert request.url.host == "ca-ecommercestore-ba-agent-dev"
+            assert request.url.path == "/responses"
+            assert not request.url.params
+            assert "Authorization" not in request.headers
+            assert "x-agent-version-override" not in request.headers
         assert request.headers["x-client-run-id"] == str(execution_id)
         captured_traceparents.append(request.headers["traceparent"])
         body = loads(request.content)
@@ -598,9 +606,18 @@ def test_hosted_agent_uses_pinned_endpoint_and_correlates_run(
     provider = TracerProvider(shutdown_on_exit=False)
     exporter = InMemorySpanExporter()
     provider.add_span_processor(SimpleSpanProcessor(exporter))
-    transport = AsyncClient(base_url="https://foundry.test/api/projects/store/", transport=MockTransport(upstream))
+    origin = (
+        "https://foundry.test/api/projects/store/" if mode == "hosted" else "http://ca-ecommercestore-ba-agent-dev/"
+    )
+    transport = AsyncClient(base_url=origin, transport=MockTransport(upstream))
     agent = FoundryProcessAgent(
-        transport, lambda: "test-token", "ba-hosted", "2", 6000, hosted=True, tracer=provider.get_tracer("ba-test")
+        transport,
+        (lambda: "test-token") if mode == "hosted" else None,
+        "ba-agent",
+        "2",
+        6000,
+        mode=mode,
+        tracer=provider.get_tracer("ba-test"),
     )
     app = create_app(
         knowledge_settings(),
@@ -631,7 +648,8 @@ def test_hosted_agent_uses_pinned_endpoint_and_correlates_run(
         assert response.json()["code"] == ("agent_invalid_response" if expected_status == 502 else "agent_unavailable")
 
     (span,) = exporter.get_finished_spans()
-    assert span.name == "ba.hosted_agent" and span.kind == SpanKind.CLIENT
+    expected_span = "ba.hosted_agent" if mode == "hosted" else "ba.container_app_agent"
+    assert span.name == expected_span and span.kind == SpanKind.CLIENT
     assert span.context is not None and span.parent is not None
     assert span.context.trace_id == int(trace_id, 16) and span.parent.span_id == int(parent_id, 16)
     assert captured_traceparents == [f"00-{trace_id}-{span.context.span_id:016x}-01"]
