@@ -16,6 +16,7 @@ from ecommerce_store_ba.application.knowledge import (
 )
 from ecommerce_store_ba.application.run_errors import (
     AgentResponseError,
+    AgentTimeoutError,
     AgentUnavailableError,
     JiraPublicationPendingError,
     JiraRejectedError,
@@ -93,6 +94,7 @@ ERRORS: dict[type[Exception], ErrorSpec] = {
     AgentResponseError: ErrorSpec(
         502, "agent_invalid_response", "Foundry returned an invalid process draft or sources."
     ),
+    AgentTimeoutError: ErrorSpec(504, "agent_timeout", "The process agent timed out. Retry with the same run ID."),
     JiraRejectedError: ErrorSpec(
         503, "jira_request_rejected", "Jira rejected the request. Check the project and credentials."
     ),

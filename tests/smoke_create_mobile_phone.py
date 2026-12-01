@@ -233,7 +233,7 @@ def main() -> None:
     if not key:
         parser.error("Set BA_API_KEY in the environment.")
     with Client(
-        base_url=getenv("BA_BASE_URL", "http://localhost:8082"), headers={"X-Api-Key": key}, timeout=195
+        base_url=getenv("BA_BASE_URL", "http://localhost:8082"), headers={"X-Api-Key": key}, timeout=235
     ) as client:
         try:
             if args.command == "prepare":

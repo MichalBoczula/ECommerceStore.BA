@@ -65,7 +65,7 @@ class RunService:
             return run
         if self._agent is None:
             raise AgentUnavailableError
-        async with self._claim(run) as (run, token):
+        async with self._claim(run, timeout_seconds=220) as (run, token):
             if run.draft is not None:
                 return run
             exchange_id, evidence = await self._load_evidence(run)
@@ -208,14 +208,14 @@ class RunService:
         return run
 
     @asynccontextmanager
-    async def _claim(self, run: Run) -> AsyncGenerator[tuple[Run, UUID]]:
+    async def _claim(self, run: Run, *, timeout_seconds: int = 180) -> AsyncGenerator[tuple[Run, UUID]]:
         token = uuid4()
         now = datetime.now(UTC)
         claimed = await self._runs.claim(run.session_id, run.id, token, now, now + timedelta(minutes=5))
         if claimed is None:
             raise RunBusyError
         try:
-            async with timeout(180):
+            async with timeout(timeout_seconds):
                 yield claimed, token
         finally:
             await self._runs.release(run.session_id, run.id, token)

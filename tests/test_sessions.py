@@ -555,12 +555,23 @@ def test_foundry_agent_uses_explicit_messages_and_validates_json_output() -> Non
 
 
 @pytest.mark.parametrize(
-    ("response_status", "model_state", "expected_status"),
-    [(200, "completed", 200), (200, "incomplete", 502), (403, "failed", 503)],
+    ("response_status", "model_state", "agent_code", "expected_status", "problem_code"),
+    [
+        (200, "completed", None, 200, None),
+        (200, "incomplete", None, 502, "agent_invalid_response"),
+        (200, "failed", "invalid_schema", 502, "agent_invalid_response"),
+        (200, "failed", "model_timeout", 504, "agent_timeout"),
+        (403, "failed", None, 503, "agent_unavailable"),
+    ],
 )
 @pytest.mark.parametrize("mode", ["hosted", "container_app"])
 def test_responses_agent_uses_configured_endpoint_and_correlates_run(
-    response_status: int, model_state: str, expected_status: int, mode: ProcessAgentMode
+    response_status: int,
+    model_state: str,
+    agent_code: str | None,
+    expected_status: int,
+    problem_code: str | None,
+    mode: ProcessAgentMode,
 ) -> None:
     trace_id = "4bf92f3577b34da6a3ce929d0e0e4736"
     parent_id = "00f067aa0ba902b7"
@@ -594,6 +605,7 @@ def test_responses_agent_uses_configured_endpoint_and_correlates_run(
                 "id": "resp-hosted",
                 "model": "gpt-6-luna",
                 "status": model_state,
+                "metadata": {"ba_error_code": agent_code} if agent_code else None,
                 "output": [
                     {
                         "type": "message",
@@ -645,7 +657,7 @@ def test_responses_agent_uses_configured_endpoint_and_correlates_run(
         assert response.json()["draft"]["agent"]["version"] == "2"
         assert response.json()["draft"]["process"]["validationRules"][0]["stepId"] == "check"
     else:
-        assert response.json()["code"] == ("agent_invalid_response" if expected_status == 502 else "agent_unavailable")
+        assert response.json()["code"] == problem_code
 
     (span,) = exporter.get_finished_spans()
     expected_span = "ba.hosted_agent" if mode == "hosted" else "ba.container_app_agent"
@@ -656,6 +668,7 @@ def test_responses_agent_uses_configured_endpoint_and_correlates_run(
     assert span.attributes and span.attributes["ba.run_id"] == str(execution_id)
     assert span.attributes["ba.provider_request_id"] == "test-provider-request"
     assert span.attributes["http.response.status_code"] == response_status
+    assert span.attributes.get("ba.error_code") == agent_code
     assert span.status.status_code == (StatusCode.OK if expected_status == 200 else StatusCode.ERROR)
     assert "commonDescription" not in str(span.attributes) and not span.events
 

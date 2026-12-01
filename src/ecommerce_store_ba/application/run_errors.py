@@ -26,6 +26,10 @@ class AgentResponseError(Exception):
     pass
 
 
+class AgentTimeoutError(Exception):
+    pass
+
+
 class JiraUnavailableError(Exception):
     pass
 

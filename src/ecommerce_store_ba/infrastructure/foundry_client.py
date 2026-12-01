@@ -11,13 +11,26 @@ from opentelemetry.trace.propagation.tracecontext import TraceContextTextMapProp
 from pydantic import BaseModel, Field, JsonValue, ValidationError
 
 from ecommerce_store_ba.application.knowledge import EvidenceBundle
-from ecommerce_store_ba.application.run_errors import AgentResponseError, AgentUnavailableError
+from ecommerce_store_ba.application.run_errors import AgentResponseError, AgentTimeoutError, AgentUnavailableError
 from ecommerce_store_ba.application.run_models import AgentReceipt, JiraContext
 from ecommerce_store_ba.application.session_service import canonical_json
 from ecommerce_store_ba.domain.process import ProcessDraft
 from ecommerce_store_ba.infrastructure.settings import ProcessAgentMode
 
 FOUNDRY_SCOPE = "https://ai.azure.com/.default"
+AGENT_ERROR_CODES = frozenset(
+    {
+        "invalid_input",
+        "invalid_schema",
+        "invalid_source_reference",
+        "model_connection_error",
+        "model_failed",
+        "model_http_error",
+        "model_refused",
+        "model_timeout",
+        "model_unavailable",
+    }
+)
 logger = getLogger(__name__)
 
 
@@ -36,6 +49,7 @@ class _Response(BaseModel):
     model: Annotated[str, Field(min_length=1)]
     status: str
     output: list[_Item]
+    metadata: dict[str, JsonValue] | None = None
 
 
 class FoundryProcessAgent:
@@ -118,7 +132,7 @@ class FoundryProcessAgent:
                     headers=headers,
                     span=span,
                 )
-            except (AgentResponseError, AgentUnavailableError) as error:
+            except (AgentResponseError, AgentTimeoutError, AgentUnavailableError) as error:
                 span.set_attribute("error.type", type(error).__name__)
                 span.set_status(StatusCode.ERROR)
                 raise
@@ -158,9 +172,16 @@ class FoundryProcessAgent:
             raise AgentUnavailableError
         try:
             result = _Response.model_validate_json(response.content)
+            if result.status != "completed":
+                code = (result.metadata or {}).get("ba_error_code")
+                if isinstance(code, str) and code in AGENT_ERROR_CODES and span is not None:
+                    span.set_attribute("ba.error_code", code)
+                if code == "model_timeout":
+                    raise AgentTimeoutError
+                raise AgentResponseError
             content = [block for item in result.output if item.type == "message" for block in item.content]
             text = [block.text for block in content if block.type == "output_text" and block.text]
-            if result.status != "completed" or len(text) != 1 or any(block.type == "refusal" for block in content):
+            if len(text) != 1 or any(block.type == "refusal" for block in content):
                 raise AgentResponseError
             draft = ProcessDraft.model_validate_json(text[0])
         except ValidationError:
