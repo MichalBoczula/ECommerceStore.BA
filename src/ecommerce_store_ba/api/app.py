@@ -268,7 +268,11 @@ async def _process_agent(config: Settings, stack: AsyncExitStack) -> ProcessAgen
         credential = stack.enter_context(DefaultAzureCredential())
         token = get_bearer_token_provider(credential, FOUNDRY_SCOPE)
     client = await stack.enter_async_context(
-        AsyncClient(base_url=str(origin).rstrip("/") + "/", timeout=90, follow_redirects=False)
+        AsyncClient(
+            base_url=str(origin).rstrip("/") + "/",
+            timeout=90 if config.foundry_agent_mode == "prompt" else 125,
+            follow_redirects=False,
+        )
     )
     tracer = None
     if config.foundry_agent_mode != "prompt":

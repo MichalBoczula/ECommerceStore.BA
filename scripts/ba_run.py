@@ -50,7 +50,7 @@ def main() -> None:
             payload = {"draftSha256": options.draft_sha256, "figjamUrl": options.figjam_url}
         if options.command == "handoff":
             path += "/handoff"
-    with Client(base_url=getenv("BA_BASE_URL", "http://localhost:8082"), timeout=195, follow_redirects=False) as client:
+    with Client(base_url=getenv("BA_BASE_URL", "http://localhost:8082"), timeout=235, follow_redirects=False) as client:
         try:
             response = client.request(method, path, headers={"X-Api-Key": key}, json=payload)
         except RequestError:

@@ -20,6 +20,8 @@ For the containerized Foundry agent, set `BA_FOUNDRY_AGENT_MODE=hosted`, the Hos
 
 For a run in hosted mode, the BA API sends `traceparent` and `x-client-run-id`. It records the `ba.hosted_agent` dependency span with `ba.run_id`, the Foundry request ID when available, HTTP status, and agent version. Look up `ba.run_id` in Log Analytics to find the API and runtime spans. The span omits request evidence and generated drafts.
 
+A Hosted Agent reporting `model_timeout` produces HTTP `504 agent_timeout` and records `ba.error_code` in the BA API span. Retry with the same run ID to reuse the saved operation evidence. The BA API waits up to 125 seconds for a Responses agent, and draft preparation has an overall deadline of 220 seconds.
+
 Set `BA_JIRA_SITE_URL` to the Jira site root for issue links. For a scoped Jira token, set `BA_JIRA_API_URL` to `https://api.atlassian.com/ex/jira/<cloud-id>`. Select the target project and a create-screen issue type that accepts Summary, Description and Labels. The Jira identity needs Browse Projects, Create Issues and, for an existing issue, Edit Issues in that project.
 
 ## Endpoints
