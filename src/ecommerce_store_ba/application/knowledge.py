@@ -55,6 +55,9 @@ class ContractSection(CitedSection):
     media_type: str
     request_schema: dict[str, JsonValue]
     reference_schemas: dict[str, JsonValue]
+    description: str = ""
+    parameters: list[dict[str, JsonValue]] = Field(default_factory=list[dict[str, JsonValue]])
+    responses: dict[str, JsonValue] = Field(default_factory=dict)
     example_request: JsonValue
     example_origin: Literal["openapi", "generated", "unavailable"]
     example_schema_valid: bool | None

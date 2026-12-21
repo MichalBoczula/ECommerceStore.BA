@@ -95,3 +95,14 @@ an unsupported step kind. A graph rule can report `root` with `transition_endpoi
 The API ignores missing or unsafe diagnostic metadata. Older agents may supply only
 the error code. Updating both services enables the additional fields for new attempts.
 The public HTTP error stays generic. No model content is required for this query.
+
+### Check GET evidence after a Knowledge API upgrade
+
+Use a new run UUID without an old evidence exchange ID. A saved exchange is
+immutable and replaying a completed run returns the original draft. Use a new
+session if the LiveDocs snapshot has changed. For Products `GET /mobile-phones`,
+review `evidence.json` before approval. Confirm that the operation describes
+`amount`, that the 200 response points to the list item schema, and that
+documented errors are present. Check scenario source IDs and execution statuses.
+A missing scenario remains a gap. A passing API example does not establish
+navigation from a storefront card to the details page.

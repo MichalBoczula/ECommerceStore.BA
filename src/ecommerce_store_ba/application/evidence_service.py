@@ -33,7 +33,7 @@ class EvidenceService:
     async def resolve(self, session_id: UUID, exchange_id: UUID, service: str, method: str, path: str) -> Exchange:
         session = await self._sessions.get(session_id)
         operation = f"{method} {path}"
-        # Knowledge API supplies operation-linked rules and Allure examples through its two lookup forms.
+        # The exact GET route retrieves linked BDD and Allure. Keep both query strings stable for replay.
         questions = (f"{operation} contract and validation", operation)
         request_json = canonical_json(
             {"kind": "operation-evidence", "service": service, "method": method, "path": path, "questions": questions}
@@ -107,6 +107,8 @@ def _collect_evidence(answers: list[Answer], service: str, snapshot_id: str, met
             limitations.append(f"Evidence without a matching contract for {method} {path} was omitted.")
             continue
         if len(matches) != 1 or (contract is not None and contract.operation_id != matches[0].operation_id):
+            raise KnowledgeResponseError
+        if any(isinstance(section, ContractSection) and section != matches[0] for section in answer.sections):
             raise KnowledgeResponseError
         contract = contract or matches[0]
         _add_sources(sources, by_id, matches[0].source_ids)
