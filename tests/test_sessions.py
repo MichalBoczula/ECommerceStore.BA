@@ -258,7 +258,7 @@ def test_resolve_evidence_pins_snapshot_and_replays_the_capture() -> None:
         assert calls == ["/api/v1/catalog", "/api/v1/query", "/api/v1/query"]
 
 
-@pytest.mark.parametrize("failure", ["different_scope", "unknown_source", "unrelated_operation"])
+@pytest.mark.parametrize("failure", ["different_scope", "unknown_source", "mixed_operations", "unrelated_operation"])
 def test_evidence_with_a_mismatched_contract_or_provenance(failure: str) -> None:
     def upstream(request: Request) -> Response:
         original = knowledge_response(request)
@@ -267,6 +267,8 @@ def test_evidence_with_a_mismatched_contract_or_provenance(failure: str) -> None
         answer = original.json()
         if failure == "different_scope":
             answer["snapshotId"] = "another-snapshot"
+        elif failure == "mixed_operations":
+            answer["sections"].append({**answer["sections"][0], "path": "/another-operation", "operationId": "Other"})
         elif failure == "unknown_source":
             answer["sections"][0]["sourceIds"] = ["unknown"]
         else:
@@ -836,3 +838,131 @@ def test_drops_unsafe_validation_metadata(key: str) -> None:
     }
     metadata[key] = "private-value"
     assert ValidationIssue.from_metadata(metadata) is None
+
+
+def test_catalog_get_keeps_response_contract_and_scenario_in_hosted_request() -> None:
+    parameters = [{"name": "amount", "in": "query", "required": True, "schema": {"type": "integer"}}]
+    responses = {
+        "200": {
+            "description": "Phones",
+            "content": {
+                "application/json": {
+                    "schema": {"type": "array", "items": {"$ref": "#/components/schemas/MobilePhoneDto"}}
+                }
+            },
+        },
+        "400": {"description": "Invalid amount"},
+        "500": {"description": "Failure"},
+    }
+    questions: list[str] = []
+
+    def upstream(request: Request) -> Response:
+        if request.method == "GET":
+            return knowledge_response(request)
+        question = loads(request.content)["question"]
+        questions.append(question)
+        source = _source("openapi", "https://docs.example.test/openapi.json")
+        contract = {
+            "type": "api_contract",
+            "title": "List phones",
+            "method": "GET",
+            "path": "/mobile-phones",
+            "operationId": "GetMobilePhones",
+            "mediaType": "",
+            "requestSchema": {},
+            "exampleRequest": None,
+            "exampleOrigin": "unavailable",
+            "exampleSchemaValid": None,
+            "referenceSchemas": {"MobilePhoneDto": {"type": "object"}},
+            "sourceIds": ["openapi"],
+            "description": "List active phones by name.",
+            "parameters": parameters,
+            "responses": responses,
+        }
+        sections: list[object] = [contract]
+        sources = [source]
+        if question == "GET /mobile-phones":
+            sources.append(_source("bdd", ALLURE_URL))
+            sections.append(
+                {
+                    "type": "scenario",
+                    "title": "List phones",
+                    "content": "Then two phones are returned",
+                    "sourceIds": ["bdd"],
+                    "executionStatus": "passed",
+                }
+            )
+        return Response(
+            200,
+            json={
+                "service": "products",
+                "requestId": str(uuid4()),
+                "isDemo": False,
+                "snapshotId": SNAPSHOT_ID,
+                "sections": sections,
+                "sources": sources,
+                "limitations": [],
+            },
+        )
+
+    app = create_app(knowledge_settings(), MemoryRepository(), knowledge_transport=MockTransport(upstream))
+    with TestClient(app) as client:
+        session = client.post("/api/v1/sessions", json={"operation": "model-flow"}, headers=HEADERS)
+        url = f"/api/v1/sessions/{session.json()['id']}/evidence/{uuid4()}"
+        body = {"service": "products", "method": "GET", "path": "/mobile-phones"}
+        result = client.put(url, json=body, headers=HEADERS)
+        assert result.status_code == 200
+        assert client.put(url, json=body, headers=HEADERS).json() == result.json()
+        evidence = EvidenceBundle.model_validate(result.json()["response"])
+    assert questions == ["GET /mobile-phones contract and validation", "GET /mobile-phones"]
+
+    steps = [
+        Step(id="start", actor_id="catalog", kind="start", label="Request phones", source_ids=["openapi"]),
+        Step(id="list", actor_id="catalog", kind="task", label="List phones", source_ids=["openapi"]),
+        Step(id="end", actor_id="catalog", kind="end", label="Return phones", source_ids=["openapi"]),
+    ]
+    expected = ProcessDraft(
+        title="List mobile phones",
+        actors=[Actor(id="catalog", name="Products")],
+        steps=steps,
+        transitions=[
+            Transition(from_id=a, to_id=b, kind="main", condition="", source_ids=["openapi"])
+            for a, b in (("start", "list"), ("list", "end"))
+        ],
+        acceptance_criteria=[
+            AcceptanceCriterion(
+                title="Limit results", given="Two phones", when="Request two", then="Return both", source_ids=["bdd"]
+            )
+        ],
+        open_questions=[],
+    )
+
+    def hosted(request: Request) -> Response:
+        payload = loads(loads(request.content)["input"])["knowledgeEvidence"]
+        assert payload["contract"]["parameters"] == parameters
+        assert payload["contract"]["responses"] == responses
+        assert payload["contract"]["description"] == "List active phones by name."
+        assert payload["scenarios"][0]["executionStatus"] == "passed"
+        assert payload["missingEvidence"] == ["validation"]
+        return Response(
+            200,
+            json={
+                "id": "resp-catalog",
+                "model": "test",
+                "status": "completed",
+                "output": [
+                    {
+                        "type": "message",
+                        "content": [{"type": "output_text", "text": expected.model_dump_json(by_alias=True)}],
+                    }
+                ],
+            },
+        )
+
+    async def exercise() -> None:
+        async with AsyncClient(base_url="https://foundry.test/", transport=MockTransport(hosted)) as client:
+            agent = FoundryProcessAgent(client, lambda: "token", "ba", "3", 6000, mode="hosted")
+            draft, _ = await agent.draft(evidence, None)
+            assert draft == expected
+
+    run(exercise())
