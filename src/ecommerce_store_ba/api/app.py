@@ -279,7 +279,7 @@ async def _process_agent(config: Settings, stack: AsyncExitStack) -> ProcessAgen
         provider = TracerProvider(resource=Resource({"service.name": "ecommerce-store-ba-api"}), shutdown_on_exit=False)
         stack.push_async_callback(to_thread, provider.shutdown)
         if connection_string := getenv("APPLICATIONINSIGHTS_CONNECTION_STRING"):
-            exporter = AzureMonitorTraceExporter(connection_string=connection_string)
+            exporter = AzureMonitorTraceExporter(connection_string=connection_string, tracer_provider=provider)
             provider.add_span_processor(BatchSpanProcessor(exporter))
         tracer = provider.get_tracer("ecommerce_store_ba.foundry")
     return FoundryProcessAgent(

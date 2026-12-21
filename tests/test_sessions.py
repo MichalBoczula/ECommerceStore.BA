@@ -605,7 +605,20 @@ def test_responses_agent_uses_configured_endpoint_and_correlates_run(
                 "id": "resp-hosted",
                 "model": "gpt-6-luna",
                 "status": model_state,
-                "metadata": {"ba_error_code": agent_code} if agent_code else None,
+                "metadata": {
+                    "ba_error_code": agent_code,
+                    **(
+                        {
+                            "ba_validation_kind": "literal_error",
+                            "ba_validation_path": "steps.0.kind",
+                            "ba_validation_count": "2",
+                        }
+                        if mode == "hosted"
+                        else {}
+                    ),
+                }
+                if agent_code
+                else None,
                 "output": [
                     {
                         "type": "message",
@@ -669,6 +682,13 @@ def test_responses_agent_uses_configured_endpoint_and_correlates_run(
     assert span.attributes["ba.provider_request_id"] == "test-provider-request"
     assert span.attributes["http.response.status_code"] == response_status
     assert span.attributes.get("ba.error_code") == agent_code
+    if mode == "hosted" and agent_code == "invalid_schema":
+        assert span.attributes["ba.validation.kind"] == "literal_error"
+        assert span.attributes["ba.validation.path"] == "steps.0.kind"
+        assert span.attributes["ba.validation.count"] == 2
+        assert "steps.0.kind" not in response.text
+    else:
+        assert "ba.validation.kind" not in span.attributes
     assert span.status.status_code == (StatusCode.OK if expected_status == 200 else StatusCode.ERROR)
     assert "commonDescription" not in str(span.attributes) and not span.events
 
@@ -782,3 +802,37 @@ def test_mongodb_persists_capture_across_restarts() -> None:
     finally:
         with MongoClient[dict[str, object]](uri, timeoutMS=3000) as mongo:
             mongo.drop_database(database)
+
+
+def test_exporter_receives_local_provider(monkeypatch: pytest.MonkeyPatch) -> None:
+    from unittest.mock import patch
+
+    monkeypatch.setenv("APPLICATIONINSIGHTS_CONNECTION_STRING", "test")
+    settings = Settings(
+        api_key=SecretStr("test-only-key"),
+        foundry_agent_mode="container_app",
+        foundry_agent_version="2",
+        process_agent_url=AnyHttpUrl("http://agent.test"),
+    )
+    app = create_app(settings, MemoryRepository(), run_repository=MemoryRuns())
+    with (
+        patch("ecommerce_store_ba.api.app.AsyncClient"),
+        patch("ecommerce_store_ba.api.app.AzureMonitorTraceExporter") as exporter,
+        TestClient(app),
+    ):
+        provider = exporter.call_args.kwargs["tracer_provider"]
+        assert isinstance(provider, TracerProvider)
+        assert provider.resource.attributes["service.name"] == "ecommerce-store-ba-api"
+
+
+@pytest.mark.parametrize("key", ["ba_validation_kind", "ba_validation_count", "ba_validation_path"])
+def test_drops_unsafe_validation_metadata(key: str) -> None:
+    from ecommerce_store_ba.infrastructure.diagnostics import ValidationIssue
+
+    metadata: dict[str, object] = {
+        "ba_validation_kind": "missing",
+        "ba_validation_count": "2",
+        "ba_validation_path": "steps.0.kind",
+    }
+    metadata[key] = "private-value"
+    assert ValidationIssue.from_metadata(metadata) is None
