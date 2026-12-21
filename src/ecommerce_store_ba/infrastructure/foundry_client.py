@@ -15,6 +15,7 @@ from ecommerce_store_ba.application.run_errors import AgentResponseError, AgentT
 from ecommerce_store_ba.application.run_models import AgentReceipt, JiraContext
 from ecommerce_store_ba.application.session_service import canonical_json
 from ecommerce_store_ba.domain.process import ProcessDraft
+from ecommerce_store_ba.infrastructure.diagnostics import ValidationIssue
 from ecommerce_store_ba.infrastructure.settings import ProcessAgentMode
 
 FOUNDRY_SCOPE = "https://ai.azure.com/.default"
@@ -176,6 +177,10 @@ class FoundryProcessAgent:
                 code = (result.metadata or {}).get("ba_error_code")
                 if isinstance(code, str) and code in AGENT_ERROR_CODES and span is not None:
                     span.set_attribute("ba.error_code", code)
+                    if code == "invalid_schema" and result.metadata:
+                        issue = ValidationIssue.from_metadata(dict(result.metadata))
+                        if issue:
+                            issue.record(span)
                 if code == "model_timeout":
                     raise AgentTimeoutError
                 raise AgentResponseError
@@ -184,6 +189,9 @@ class FoundryProcessAgent:
             if len(text) != 1 or any(block.type == "refusal" for block in content):
                 raise AgentResponseError
             draft = ProcessDraft.model_validate_json(text[0])
-        except ValidationError:
+        except ValidationError as exc:
+            if span is not None:
+                span.set_attribute("ba.error_code", "invalid_schema")
+                ValidationIssue.from_error(exc).record(span)
             raise AgentResponseError from None
         return draft, AgentReceipt(name=self._name, version=self._version, response_id=result.id, model=result.model)

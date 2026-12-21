@@ -73,3 +73,25 @@ Reuse the session ID, run ID, draft hash and FigJam URL for every retry. BA keep
 ## Package for DEV
 
 On pushes to `main`, CI publishes the tested and scanned BA image to Docker Hub with the commit SHA and `latest` tags. A manual run on `main` publishes the commit SHA tag. Publication uses `DOCKER_USER` and `DOCKER_TOKEN`. Use `imageReference` from the `image-reference` artifact to set `app_images.ba` in Terraform. The deployment review and provider acceptance are tracked in BA/06.
+
+## Diagnose an invalid draft in Log Analytics
+
+Select the time window of the attempt and replace the run UUID below. A retry can
+reuse the run ID, so compare timestamps and operation IDs.
+
+~~~kusto
+AppDependencies
+| where tostring(Properties["ba.run_id"]) == "<run UUID>"
+| where Name in ("ba.hosted_agent", "ba.container_app_agent")
+| project TimeGenerated, OperationId, Name, Code=Properties["ba.error_code"],
+    Path=Properties["ba.validation.path"], Kind=Properties["ba.validation.kind"],
+    Count=Properties["ba.validation.count"], RequestId=Properties["ba.provider_request_id"]
+| order by TimeGenerated desc
+~~~
+
+For `invalid_schema`, the first failing path uses zero-based indexes and the count
+covers all reported errors. For example, `steps.0.kind` with `literal_error` indicates
+an unsupported step kind. A graph rule can report `root` with `transition_endpoint`.
+The API ignores missing or unsafe diagnostic metadata. Older agents may supply only
+the error code. Updating both services enables the additional fields for new attempts.
+The public HTTP error stays generic. No model content is required for this query.
